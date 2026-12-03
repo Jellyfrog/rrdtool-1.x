@@ -1086,6 +1086,61 @@ int rrd_reduce_data(
 }
 
 
+/* Fetch through rrdcached for DEF i. Ask only for the data sources that
+ * the DEFs sharing this fetch (same key) use, and for the DEF's step. If
+ * that fails, try once more for all data sources: that is what the local
+ * path reads, so a DS missing from the file is then reported (or, with
+ * ALLOW_MISSING_DS, filled with unknowns) per DEF by the caller, and the
+ * other DEFs on the file keep their data. */
+static int data_fetch_daemon(
+    image_desc_t *im,
+    char **keys,
+    int i,
+    unsigned long *ft_step)
+{
+    const char **names;
+    unsigned long names_cnt = 0;
+    time_t    start = im->gdes[i].start;
+    time_t    end = im->gdes[i].end;
+    unsigned long step = *ft_step;
+    int       j, k;
+    int       status;
+
+    names = malloc(sizeof(*names) * im->gdes_c);
+    if (names != NULL) {
+        for (j = i; j < (int) im->gdes_c; j++) {
+            if (im->gdes[j].gf != GF_DEF || keys[j] == NULL
+                || strcmp(keys[j], keys[i]) != 0)
+                continue;
+            for (k = 0; k < (int) names_cnt; k++)
+                if (strcmp(names[k], im->gdes[j].ds_nam) == 0)
+                    break;
+            if (k == (int) names_cnt)
+                names[names_cnt++] = im->gdes[j].ds_nam;
+        }
+    }
+
+    status = rrdc_fetch_r2(im->gdes[i].rrd, cf_to_string(im->gdes[i].cf),
+                           &im->gdes[i].start, &im->gdes[i].end, ft_step,
+                           names_cnt, names,
+                           &im->gdes[i].ds_cnt,
+                           &im->gdes[i].ds_namv, &im->gdes[i].data);
+    if (status != 0 && names_cnt > 0) {
+        rrd_clear_error();
+        im->gdes[i].start = start;
+        im->gdes[i].end = end;
+        *ft_step = step;
+        status = rrdc_fetch_r2(im->gdes[i].rrd,
+                               cf_to_string(im->gdes[i].cf),
+                               &im->gdes[i].start, &im->gdes[i].end, ft_step,
+                               0, NULL,
+                               &im->gdes[i].ds_cnt,
+                               &im->gdes[i].ds_namv, &im->gdes[i].data);
+    }
+    free(names);
+    return status;
+}
+
 /* get the data required for the graphs from the
    relevant rrds ... */
 
@@ -1093,6 +1148,28 @@ int data_fetch(
     image_desc_t *im)
 {
     int       i, ii;
+    int       rc = 0;
+    char    **keys;
+
+    /* The fetch key of every DEF, taken before data_fetch() changes their
+     * step: a DEF's step is set from the fetch result below, and looking
+     * it up or storing it under the changed step would miss DEFs on the
+     * same file that are still to come. */
+    keys = calloc(im->gdes_c ? im->gdes_c : 1, sizeof(*keys));
+    if (keys == NULL) {
+        rrd_set_error("cannot allocate memory");
+        return -1;
+    }
+    for (i = 0; i < (int) im->gdes_c; i++) {
+        if (im->gdes[i].gf != GF_DEF)
+            continue;
+        keys[i] = gdes_fetch_key(im->gdes[i]);
+        if (keys[i] == NULL) {
+            rrd_set_error("cannot allocate memory");
+            rc = -1;
+            goto out;
+        }
+    }
 
     /* pull the data from the rrd files ... */
     for (i = 0; i < (int) im->gdes_c; i++) {
@@ -1102,10 +1179,8 @@ int data_fetch(
 
         /* do we have it already ? */
         gpointer  value;
-        char     *key = gdes_fetch_key(im->gdes[i]);
         gboolean  ok =
-            g_hash_table_lookup_extended(im->rrd_map, key, NULL, &value);
-        free(key);
+            g_hash_table_lookup_extended(im->rrd_map, keys[i], NULL, &value);
         if (ok) {
             ii = GPOINTER_TO_INT(value);
             im->gdes[i].start = im->gdes[ii].start;
@@ -1135,13 +1210,7 @@ int data_fetch(
              * If there is no connection, for example because no daemon address
              * was specified, (try to) use the local file directly. */
             if (rrdc_is_connected(rrd_daemon)) {
-                status = rrdc_fetch(im->gdes[i].rrd,
-                                    cf_to_string(im->gdes[i].cf),
-                                    &im->gdes[i].start,
-                                    &im->gdes[i].end,
-                                    &ft_step,
-                                    &im->gdes[i].ds_cnt,
-                                    &im->gdes[i].ds_namv, &im->gdes[i].data);
+                status = data_fetch_daemon(im, keys, i, &ft_step);
                 if (status != 0) {
                     if (im->extra_flags & ALLOW_MISSING_DS) {
                         rrd_clear_error();
@@ -1151,10 +1220,14 @@ int data_fetch(
                                             &im->gdes[i].ds_cnt,
                                             im->gdes[i].ds_nam,
                                             &im->gdes[i].ds_namv,
-                                            &im->gdes[i].data) == -1)
-                            return -1;
-                    } else
-                        return (status);
+                                            &im->gdes[i].data) == -1) {
+                            rc = -1;
+                            goto out;
+                        }
+                    } else {
+                        rc = status;
+                        goto out;
+                    }
                 }
             } else {
                 if ((rrd_fetch_fn(im->gdes[i].rrd,
@@ -1174,10 +1247,14 @@ int data_fetch(
                                             &im->gdes[i].ds_cnt,
                                             im->gdes[i].ds_nam,
                                             &im->gdes[i].ds_namv,
-                                            &im->gdes[i].data) == -1)
-                            return -1;
-                    } else
-                        return -1;
+                                            &im->gdes[i].data) == -1) {
+                            rc = -1;
+                            goto out;
+                        }
+                    } else {
+                        rc = -1;
+                        goto out;
+                    }
                 }
             }
             im->gdes[i].data_first = 1;
@@ -1193,7 +1270,8 @@ int data_fetch(
                      gdes[i].cf, ft_step, &im->gdes[i].start,
                      &im->gdes[i].end, &im->gdes[i].step, &im->gdes[i].ds_cnt,
                      &im->gdes[i].data)) {
-                    return -1;
+                    rc = -1;
+                    goto out;
                 }
             } else {
                 im->gdes[i].step = ft_step;
@@ -1210,7 +1288,8 @@ int data_fetch(
             if (!(im->extra_flags & ALLOW_MISSING_DS)) {
                 rrd_set_error("No DS called '%s' in '%s'",
                               im->gdes[i].ds_nam, im->gdes[i].rrd);
-                return -1;
+                rc = -1;
+                goto out;
             }
             /* The file exists but lacks this DS. Give the DEF its own
              * all-unknown data instead of indexing the fetched rows with
@@ -1231,16 +1310,24 @@ int data_fetch(
                                 &im->gdes[i].ds_cnt,
                                 im->gdes[i].ds_nam,
                                 &im->gdes[i].ds_namv,
-                                &im->gdes[i].data) == -1)
-                return -1;
+                                &im->gdes[i].data) == -1) {
+                rc = -1;
+                goto out;
+            }
             im->gdes[i].ds = 0;
             continue;
         }
-        // remember that we already got this one
-        g_hash_table_insert(im->rrd_map, gdes_fetch_key(im->gdes[i]),
-                            GINT_TO_POINTER(i));
+        // remember that we already got this one (rrd_map frees the key)
+        if (!ok) {
+            g_hash_table_insert(im->rrd_map, keys[i], GINT_TO_POINTER(i));
+            keys[i] = NULL;
+        }
     }
-    return 0;
+  out:
+    for (i = 0; i < (int) im->gdes_c; i++)
+        free(keys[i]);
+    free(keys);
+    return rc;
 }
 
 /* evaluate the expressions in the CDEF functions */

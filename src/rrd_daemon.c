@@ -2078,11 +2078,16 @@ static void free_fetch_parsed(
     unsigned int i;
 
     rrd_freemem(parsed->file);
-    for (i = 0; i < parsed->ds_cnt; i++)
+    for (i = 0; parsed->ds_namv != NULL && i < parsed->ds_cnt; i++)
         rrd_freemem(parsed->ds_namv[i]);
     rrd_freemem(parsed->ds_namv);
     rrd_freemem(parsed->data);
     rrd_freemem(parsed->field_idx);
+    parsed->file = NULL;
+    parsed->ds_cnt = 0;
+    parsed->ds_namv = NULL;
+    parsed->data = NULL;
+    parsed->field_idx = NULL;
 }
 
 static int handle_request_fetch_parse(
@@ -2093,11 +2098,21 @@ static int handle_request_fetch_parse(
     char     *start_str;
     char     *end_str;
 
+    char    **fields = NULL;
+    size_t    fields_cnt = 0;
+
     time_t    t;
     int       status;
+    int       rc = -1;
 
+    /* everything free_fetch_parsed() frees, so that the early error
+     * returns below can call it */
     parsed->file = NULL;
     parsed->cf = NULL;
+    parsed->ds_cnt = 0;
+    parsed->ds_namv = NULL;
+    parsed->data = NULL;
+    parsed->field_idx = NULL;
     start_str = NULL;
     end_str = NULL;
 
@@ -2134,12 +2149,12 @@ static int handle_request_fetch_parse(
     parsed->file = get_abs_path(pbuffile);
     if (parsed->file == NULL) {
         send_response(sock, RESP_ERR, "%s\n", rrd_strerror(ENOMEM));
-        return -1;
+        goto fail;
     }
     if (!check_file_access(parsed->file, sock)) {
         send_response(sock, RESP_ERR, "%s: %s\n", parsed->file,
                       rrd_strerror(EACCES));
-        return -1;      /* failure */
+        goto fail;
     }
 
     status = flush_file(parsed->file);
@@ -2147,7 +2162,8 @@ static int handle_request_fetch_parse(
         send_response(sock, RESP_ERR,
                       "flush_file (%s) failed with status %i.\n",
                       parsed->file, status);
-        return status;
+        rc = status;
+        goto fail;
     }
 
     t = time(NULL);     /* "now" */
@@ -2164,7 +2180,7 @@ static int handle_request_fetch_parse(
             send_response(sock, RESP_ERR,
                           "Cannot parse start time `%s': Only simple integers are allowed.\n",
                           start_str);
-            return -1;
+            goto fail;
         }
 
         if (value > 0)
@@ -2187,7 +2203,7 @@ static int handle_request_fetch_parse(
             send_response(sock, RESP_ERR,
                           "Cannot parse end time `%s': Only simple integers are allowed.\n",
                           end_str);
-            return -1;
+            goto fail;
         }
 
         if (value > 0)
@@ -2198,18 +2214,52 @@ static int handle_request_fetch_parse(
         parsed->end_tm = t;
     }
 
-    parsed->step = -1;
-    parsed->ds_cnt = 0;
-    parsed->ds_namv = NULL;
-    parsed->data = NULL;
+    /* Collect the remaining arguments: an optional "step=<seconds>" and the
+     * columns to return. The step has to be known before rrd_fetch_r()
+     * runs, the columns can only be checked after it. "step=" cannot be a
+     * column name, since DS names never contain '='. Every field consumes
+     * at least one byte of the buffer, so buffer_size bounds their number. */
+    parsed->step = 0;
+    {
+        char     *field;
 
+        fields = malloc(sizeof(*fields) * (buffer_size + 1));
+        if (fields == NULL) {
+            send_response(sock, RESP_ERR, "Failed memory allocation\n");
+            goto fail;
+        }
+        while (buffer_get_field(&buffer, &buffer_size, &field) == 0) {
+            if (strncmp(field, "step=", 5) == 0) {
+                char     *endptr = NULL;
+                unsigned long value;
+
+                errno = 0;
+                value = strtoul(field + 5, &endptr, 10);
+                if (parsed->step != 0 || field[5] < '0' || field[5] > '9'
+                    || *endptr != '\0' || errno != 0 || value == 0
+                    || value > LONG_MAX) {
+                    send_response(sock, RESP_ERR,
+                                  "Invalid or repeated step option `%s'\n",
+                                  field);
+                    goto fail;
+                }
+                parsed->step = value;
+                continue;
+            }
+            fields[fields_cnt++] = field;
+        }
+    }
+
+    /* -1 lets rrd_fetch_r() pick the finest RRA, as before this option. */
+    if (parsed->step == 0)
+        parsed->step = -1;
     status = rrd_fetch_r(parsed->file, parsed->cf,
                          &parsed->start_tm, &parsed->end_tm, &parsed->step,
                          &parsed->ds_cnt, &parsed->ds_namv, &parsed->data);
     if (status != 0) {
         send_response(sock, RESP_ERR,
                       "rrd_fetch_r failed: %s\n", rrd_get_error());
-        return -1;
+        goto fail;
     }
 
     parsed->steps = (parsed->end_tm - parsed->start_tm) / parsed->step;
@@ -2217,25 +2267,25 @@ static int handle_request_fetch_parse(
     /* prepare field index */
     {
         unsigned int i;
+        size_t    f;
         char     *field;
 
         parsed->field_cnt = 0;
         parsed->field_idx =
             malloc(sizeof(*parsed->field_idx) * parsed->ds_cnt);
         if (parsed->field_idx == NULL) {
-            free_fetch_parsed(parsed);
             send_response(sock, RESP_ERR, "Failed memory allocation\n");
-            return -1;
+            goto fail;
         }
 
-        /* now parse the extra names */
-        while (buffer_get_field(&buffer, &buffer_size, &field) == 0) {
+        /* now match the requested names */
+        for (f = 0; f < fields_cnt; f++) {
+            field = fields[f];
             /* check boundaries */
             if (parsed->field_cnt >= parsed->ds_cnt) {
-                free_fetch_parsed(parsed);
                 send_response(sock, RESP_ERR,
                               "too many fields given - duplicates!\n");
-                return -1;
+                goto fail;
             }
             /* if the field is empty, then next */
             if (field[0] == 0)
@@ -2250,18 +2300,17 @@ static int handle_request_fetch_parse(
                 }
             }
             if (found >= parsed->ds_cnt) {
-                free_fetch_parsed(parsed);
+                /* (the reply used to be sent after parsed->file was freed) */
                 send_response(sock, RESP_ERR,
                               "field %s not found in %s\n",
                               field, parsed->file);
-                return -1;
+                goto fail;
             }
             for (i = 0; i < parsed->field_cnt; i++) {
                 if (parsed->field_idx[i] == found) {
-                    free_fetch_parsed(parsed);
                     send_response(sock, RESP_ERR,
                                   "field %s already used\n", field);
-                    return -1;
+                    goto fail;
                 }
             }
             parsed->field_idx[parsed->field_cnt++] = found;
@@ -2273,7 +2322,14 @@ static int handle_request_fetch_parse(
             }
         }
     }
+    free(fields);
     return 0;
+
+  fail:
+    /* the error has been sent; free what was allocated */
+    free(fields);
+    free_fetch_parsed(parsed);
+    return rc;
 }
 
 static int handle_request_fetch(
@@ -3303,14 +3359,19 @@ static command_t list_of_commands[] = { /* {{{ */
      "FETCH",
      handle_request_fetch,
      CMD_CONTEXT_CLIENT,
-     "FETCH <file> <CF> [<start> [<end>] [<column>...]]\n",
-     "The 'FETCH' can be used by the client to retrieve values from an RRD file.\n"},
+     "FETCH <file> <CF> [<start> [<end>] [step=<seconds>] [<column>...]]\n",
+     "The 'FETCH' can be used by the client to retrieve values from an RRD file.\n"
+     "step=<seconds> asks for that resolution, as 'rrdtool fetch -r' does;\n"
+     "without it the finest RRA covering the range is used. The columns, if\n"
+     "given, limit the reply to those data sources, in that order.\n"},
     {
      "FETCHBIN",
      handle_request_fetchbin,
      CMD_CONTEXT_CLIENT,
-     "FETCHBIN <file> <CF> [<start> [<end>] [<column>...]]\n",
-     "The 'FETCHBIN' can be used by the client to retrieve values from an RRD file.\n"},
+     "FETCHBIN <file> <CF> [<start> [<end>] [step=<seconds>] [<column>...]]\n",
+     "The 'FETCHBIN' can be used by the client to retrieve values from an RRD file.\n"
+     "It takes the same arguments as FETCH and returns each column as one\n"
+     "block of native doubles instead of text.\n"},
     {
      "INFO",
      handle_request_info,
